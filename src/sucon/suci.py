@@ -12,10 +12,8 @@ import hashlib
 import hmac
 from dataclasses import dataclass
 
-HEX_DIGITS = "0123456789abcdef"
 SCHEMES = (0, 1, 2)
 EPHEMERAL = 32
-PREFIX = "suci-0"
 
 
 class SuciError(ValueError):
@@ -43,11 +41,20 @@ class Supi:
         return self.mcc + self.mnc + self.msin
 
 
+def _is_ascii_digits(value):
+    """True when ``value`` is a non empty string of ASCII decimal digits."""
+    return (
+        isinstance(value, str)
+        and value != ""
+        and all("0" <= char <= "9" for char in value)
+    )
+
+
 def encode_bcd(digits):
     """Pack a digit string, low nibble first, padding an odd count with 0xF."""
-    if not isinstance(digits, str) or not digits or not digits.isdigit():
+    if not _is_ascii_digits(digits):
         raise SuciError("bcd input must be digits")
-    padded = digits + ("0" if len(digits) % 2 else "")
+    padded = digits + ("f" if len(digits) % 2 else "")
     out = bytearray()
     for index in range(0, len(padded), 2):
         low = int(padded[index], 16)
@@ -60,26 +67,36 @@ def decode_bcd(data):
     """Unpack BCD digits; a single trailing 0xF nibble marks odd padding."""
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise SuciError("bcd input must be non empty bytes")
-    text = []
-    for byte in bytes(data):
-        text.append(HEX_DIGITS[byte >> 4])
-        text.append(HEX_DIGITS[byte & 0x0F])
-    value = "".join(text)
-    if value.endswith("f"):
-        value = value[:-1]
-    elif "f" in value:
-        raise SuciError("padding nibble before the end")
-    if not value or not value.isdigit():
-        raise SuciError("bcd payload is not numeric")
-    return value
+    raw = bytes(data)
+    last = len(raw) - 1
+    digits = []
+    for index, byte in enumerate(raw):
+        low, high = byte & 0x0F, byte >> 4
+        if low > 9:
+            raise SuciError("bcd payload is not numeric")
+        digits.append(chr(ord("0") + low))
+        if high == 0x0F:
+            if index != last:
+                raise SuciError("padding nibble before the end")
+        elif high > 9:
+            raise SuciError("bcd payload is not numeric")
+        else:
+            digits.append(chr(ord("0") + high))
+    return "".join(digits)
 
 
 def validate_plmn(mcc, mnc):
     """Check the mobile country and network codes."""
-    if not isinstance(mcc, str) or len(mcc) != 3:
+    if not _is_ascii_digits(mcc) or len(mcc) != 3:
         raise SuciError("mcc must be three digits")
-    if not isinstance(mnc, str) or len(mnc) not in (2, 3) or not mnc.isdigit():
+    if not _is_ascii_digits(mnc) or len(mnc) not in (2, 3):
         raise SuciError("mnc must be two or three digits")
+
+
+def _validate_routing(routing):
+    """Check the four digit routing indicator."""
+    if not _is_ascii_digits(routing) or len(routing) != 4:
+        raise SuciError("routing indicator must be four digits")
 
 
 def kdf(key, seed, length):
@@ -91,7 +108,7 @@ def kdf(key, seed, length):
     if length < 1:
         raise SuciError("kdf length must be positive")
     out = bytearray()
-    counter = 0
+    counter = 1
     while len(out) < length:
         out.extend(
             hmac.new(bytes(key), bytes(seed) + counter.to_bytes(4, "big"), hashlib.sha256).digest()
@@ -103,28 +120,34 @@ def kdf(key, seed, length):
 def _parse_hex(text, what):
     if not isinstance(text, str):
         raise SuciError("%s must be hexadecimal text" % what)
-    try:
-        return bytes.fromhex(text[: len(text) - len(text) % 2])
-    except ValueError:
+    if len(text) % 2:
+        raise SuciError("%s must have an even number of hex digits" % what)
+    if not text or any(char not in "0123456789abcdefABCDEF" for char in text):
         raise SuciError("%s is not hexadecimal" % what)
+    return bytes.fromhex(text)
 
 
 def parse_suci(text):
     """Parse the textual SUCI form."""
     if not isinstance(text, str):
         raise SuciError("suci must be text")
-    parts = text.strip().split("-")
+    parts = text.split("-")
     if len(parts) != 8:
         raise SuciError("suci needs eight dash separated parts")
     if parts[0] != "suci" or parts[1] != "0":
         raise SuciError("only suci profile 0 is supported")
     mcc, mnc, routing, scheme, key_id, output = parts[2:]
     validate_plmn(mcc, mnc)
-    if not scheme.isdigit():
+    _validate_routing(routing)
+    if not _is_ascii_digits(scheme):
         raise SuciError("scheme id must be numeric")
     scheme_id = int(scheme)
-    if not key_id.isdigit():
+    if scheme_id not in SCHEMES:
+        raise SuciError("unsupported scheme id")
+    if not _is_ascii_digits(key_id):
         raise SuciError("key id must be numeric")
+    if int(key_id) > 0xFF:
+        raise SuciError("key id must fit in one byte")
     raw = _parse_hex(output, "scheme output")
     if len(raw) < EPHEMERAL + 1:
         raise SuciError("scheme output is too short")
@@ -155,14 +178,19 @@ def format_suci(suci):
 def conceal(mcc, mnc, msin, routing, scheme, key_id, hn_key, ephemeral):
     """Conceal an MSIN and return the resulting SUCI."""
     validate_plmn(mcc, mnc)
-    if len(routing) != 4 or not routing.isdigit():
-        raise SuciError("routing indicator must be four digits")
+    _validate_routing(routing)
     if scheme not in SCHEMES:
         raise SuciError("unsupported scheme id")
+    if not isinstance(key_id, int) or isinstance(key_id, bool) or not 0 <= key_id <= 0xFF:
+        raise SuciError("key id must fit in one byte")
     if not isinstance(ephemeral, (bytes, bytearray)) or len(ephemeral) != EPHEMERAL:
         raise SuciError("ephemeral key must be 32 bytes")
     plain = encode_bcd(msin)
-    stream = kdf(hn_key, b"suci" + bytes(ephemeral) + bytes([scheme, key_id]), len(plain))
+    stream = kdf(
+        hn_key,
+        b"suci" + bytes(ephemeral) + bytes([scheme, key_id]),
+        len(plain),
+    )
     output = bytes(left ^ right for left, right in zip(plain, stream))
     return Suci(
         mcc=mcc,
@@ -180,12 +208,16 @@ def deconceal(suci, hn_key, expected_key_id):
         raise SuciError("deconceal needs a suci")
     if suci.scheme not in SCHEMES:
         raise SuciError("unsupported scheme id")
+    if suci.key_id != expected_key_id:
+        raise SuciError("unknown key id")
     ephemeral = suci.output[:EPHEMERAL]
     ciphertext = suci.output[EPHEMERAL:]
     if not ciphertext:
         raise SuciError("scheme output has no ciphertext")
     stream = kdf(
-        hn_key, b"suci" + ephemeral + bytes([suci.scheme]), len(ciphertext)
+        hn_key,
+        b"suci" + ephemeral + bytes([suci.scheme, suci.key_id]),
+        len(ciphertext),
     )
     plain = bytes(left ^ right for left, right in zip(ciphertext, stream))
     return Supi(mcc=suci.mcc, mnc=suci.mnc, msin=decode_bcd(plain))
@@ -195,4 +227,4 @@ def format_supi(supi):
     """Render the IMSI of a SUPI without padding the network code."""
     if not isinstance(supi, Supi):
         raise SuciError("format_supi needs a supi")
-    return "imsi-" + supi.mcc + supi.mnc.zfill(3) + supi.msin
+    return "imsi-" + supi.mcc + supi.mnc + supi.msin
